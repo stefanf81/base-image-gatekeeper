@@ -62,7 +62,8 @@ The whole flow has run live on GitHub:
   - a stale commit;
   - a merge during a release (the grant was withdrawn before `sign`);
   - a non-reproducible image (the two independent builds differed);
-  - a release after a policy change, until the base image was approved again;
+  - a release after a change to the base policy fingerprint (here a comment in the gate's
+    `scripts/evaluate.py`; policy or code alike), until the base image was approved again;
   - an admin bypass of the reviewer approval.
 
 Every run is listed, with links, in the results log at the end of [RUNBOOK.md](RUNBOOK.md)
