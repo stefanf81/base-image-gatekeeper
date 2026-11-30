@@ -75,11 +75,21 @@ jobs:
           set -euo pipefail
           umask 077
           bash ci/require_tools.sh base
+          # Registry logins go to a config directory of this step only (crane, syft and diffoci
+          # all read DOCKER_CONFIG), removed when the step ends: later steps, which a pull
+          # request can change, never find the tokens in ~/.docker/config.json.
+          export DOCKER_CONFIG="$RUNNER_TEMP/base-gate-docker-config"
+          mkdir -p "$DOCKER_CONFIG"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GHCR_PASS" | crane auth login "$GHCR_HOST" --username "$GHCR_USER" --password-stdin
           if [[ -n "$DOCKERHUB_TOKEN" && -n "$DOCKERHUB_USERNAME" ]]; then
             printf '%s' "$DOCKERHUB_TOKEN" | crane auth login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          elif [[ -n "$DOCKERHUB_TOKEN" ]]; then
+            echo '::warning::Secret DOCKERHUB_TOKEN is set but variable DOCKERHUB_USERNAME is not: pulling from Docker Hub anonymously.'
+          elif [[ -n "$DOCKERHUB_USERNAME" ]]; then
+            echo '::warning::Variable DOCKERHUB_USERNAME is set but secret DOCKERHUB_TOKEN is not: pulling from Docker Hub anonymously.'
           else
-            echo 'No DOCKERHUB_TOKEN: pulling from Docker Hub anonymously (rate-limited per IP address).'
+            echo 'No Docker Hub login configured: pulling from Docker Hub anonymously (rate-limited per IP address).'
           fi
           bash base-gate/compare_all.sh "$RUNNER_TEMP/plan.json" reports
       - name: Decide (block or attention findings fail the build)

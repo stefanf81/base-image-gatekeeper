@@ -208,6 +208,9 @@ STUB_CRANE = r'''#!/usr/bin/env bash
 for a in "$@"; do [[ "$a" == *@sha256:* ]] && ref="$a"; done
 echo "$1 $ref" >> "$STUB_DIR/calls.log"
 if [[ -n "${MISSING_PREFIX:-}" && "$ref" == "$MISSING_PREFIX"* ]]; then echo "MANIFEST_UNKNOWN: $ref" >&2; exit 1; fi
+if [[ -n "${BROKEN_PREFIX:-}" && "$ref" == "$BROKEN_PREFIX"* && "$1" != digest && "$1" != manifest ]]; then
+  echo "BLOB_UNKNOWN: $ref" >&2; exit 1
+fi
 case "$1" in
   digest)
     if [[ -n "${LIE_PREFIX:-}" && "$ref" == "$LIE_PREFIX"* ]]; then echo "sha256:$(printf '%064d' 7)"; else echo "${ref##*@}"; fi ;;
@@ -332,6 +335,33 @@ class CompareAllTests(unittest.TestCase):
                                  f'old {TEMURIN}@{A}\nnew {TEMURIN}@{B}\n')
                 self.assertNotIn(f'export {APPROVED}', calls)
 
+    def test_source_that_fails_mid_comparison_is_retried_from_the_next(self):
+        result, calls = self.compare_with_sources(self.MIRRORED, BROKEN_PREFIX=APPROVED)
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        self.assertIn(f'comparison reading {APPROVED}@{A} and {APPROVED}@{B} failed', result.stderr)
+        self.assertIn('retrying from the next source', result.stderr)
+        self.assertEqual((self.dir / 'r/c1/sources.txt').read_text(), f'old {TEMURIN}@{A}\nnew {TEMURIN}@{B}\n')
+        self.assertIn(f'export {TEMURIN}@{A}', calls)
+        self.assertEqual(json.loads((self.dir / 'r/c1/decision.json').read_text())['decision'], 'REVIEW')
+        self.assertEqual(sorted(p.name for p in (self.dir / 'r').iterdir()), ['c1', 'entries.txt'])  # no attempt left
+
+    def test_a_source_failing_on_one_side_only_still_moves_both_on(self):
+        sources = {'old': [f'{APPROVED}@{A}', f'{TEMURIN}@{A}'], 'new': [f'{TEMURIN}@{B}']}
+        result, _ = self.compare_with_sources(sources, BROKEN_PREFIX=APPROVED)
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        self.assertEqual((self.dir / 'r/c1/sources.txt').read_text(), f'old {TEMURIN}@{A}\nnew {TEMURIN}@{B}\n')
+
+    def test_comparison_failing_from_every_source_stops(self):
+        result, _ = self.compare_with_sources(self.MIRRORED, BROKEN_PREFIX='docker.io/')
+        self.assertEqual(result.returncode, 0)  # control: only the mirror is broken
+        result, _ = self.compare_with_sources(self.MIRRORED, BROKEN_PREFIX='')
+        self.assertEqual(result.returncode, 0)  # control: an empty prefix breaks nothing
+        result, _ = self.compare_with_sources({'old': [f'{TEMURIN}@{A}'], 'new': [f'{TEMURIN}@{B}']},
+                                              BROKEN_PREFIX=TEMURIN)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('comparison c1 failed from every source', result.stderr)
+        self.assertFalse((self.dir / 'r/c1/decision.json').exists())
+
     def test_no_source_serving_the_digest_stops(self):
         result, _ = self.compare_with_sources(self.MIRRORED, LIE_PREFIX='')  # control: works
         self.assertEqual(result.returncode, 0)
@@ -365,6 +395,7 @@ class CompareAllTests(unittest.TestCase):
                                 cwd=ROOT, env=dict(self.env, LIE_PREFIX=APPROVED), capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('no source serves', result.stderr)
+        self.assertIn(f'the pinned registry answered for {APPROVED}@{A}: sha256:{"0" * 63}7', result.stderr)
         self.assertNotIn('export ', (self.dir / 'calls.log').read_text())
 
     def test_malformed_plan_is_refused(self):
@@ -490,6 +521,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(holders[0]['env']['DOCKERHUB_TOKEN'], '${{ secrets.DOCKERHUB_TOKEN }}')
         self.assertIn('if [[ -n "$DOCKERHUB_TOKEN" && -n "$DOCKERHUB_USERNAME" ]]', holders[0]['run'])
         self.assertNotIn('DOCKERHUB', json.dumps(self.gate.get('env', {})))
+
+    def test_registry_logins_stay_in_the_compare_step(self):
+        [compare] = [s for s in self.gate['steps'] if 'compare_all.sh' in s.get('run', '')]
+        run = compare['run']
+        config = run.index('export DOCKER_CONFIG="$RUNNER_TEMP/base-gate-docker-config"')
+        self.assertLess(config, run.index('crane auth login'))
+        self.assertLess(run.index("trap 'rm -rf -- \"$DOCKER_CONFIG\"' EXIT"), run.index('crane auth login'))
+        later = [s for s in self.gate['steps'][self.gate['steps'].index(compare) + 1:]]
+        self.assertNotIn('DOCKER_CONFIG', json.dumps(later))
+
+    def test_half_configured_docker_hub_login_warns(self):
+        [compare] = [s for s in self.gate['steps'] if 'compare_all.sh' in s.get('run', '')]
+        body = compare['run'].split('bash ci/require_tools.sh base', 1)[1].split('bash base-gate/compare_all.sh', 1)[0]
+        for token, user, expected in (('t', '', 'DOCKERHUB_TOKEN is set but variable DOCKERHUB_USERNAME is not'),
+                                      ('', 'u', 'DOCKERHUB_USERNAME is set but secret DOCKERHUB_TOKEN is not'),
+                                      ('', '', 'No Docker Hub login configured'),
+                                      ('t', 'u', 'LOGIN docker.io u')):
+            with self.subTest(token=bool(token), user=bool(user)), tempfile.TemporaryDirectory() as tmp:
+                bindir = pathlib.Path(tmp, 'bin')
+                bindir.mkdir()
+                (bindir / 'crane').write_text('#!/usr/bin/env bash\n'
+                                              '[[ "$1 $2" == "auth login" ]] && echo "LOGIN $3 $5" '
+                                              '&& test -n "$DOCKER_CONFIG" && cat > /dev/null\n')
+                (bindir / 'crane').chmod(0o755)
+                out = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + body], capture_output=True, text=True,
+                                     env=dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', RUNNER_TEMP=tmp,
+                                              GHCR_PASS='p', GHCR_HOST='ghcr.io', GHCR_USER='me',
+                                              DOCKERHUB_TOKEN=token, DOCKERHUB_USERNAME=user))
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(expected, out.stdout)
+                self.assertFalse(pathlib.Path(tmp, 'base-gate-docker-config').exists())  # removed at exit
 
     def test_release_gate_can_read_the_ci_runs(self):
         gate = yaml.load((ROOT / '.github/workflows/release-gate.yml').read_text(), Loader=yaml.BaseLoader)

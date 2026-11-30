@@ -672,10 +672,6 @@ class ImageBuildTests(unittest.TestCase):
         self.assertIn('USER 10001:10001', text)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ReleaseChainSimulator:
     """Minimal model of how GitHub Actions decides whether a job runs (PoC regression test).
 
@@ -770,3 +766,7 @@ class ReleaseChainTests(unittest.TestCase):
     def test_no_job_uses_always(self):
         for path in (ROOT / '.github/workflows').glob('*.yml'):
             self.assertNotIn('always() &&', path.read_text(), path.name)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -57,6 +57,10 @@ Two settings keep the gate from failing for that reason alone:
   - A source is used only if it serves exactly the pinned digest. Otherwise the next one is
     tried, and finally the pinned registry. A mirror can save downloads but can never change
     what is compared.
+  - If the comparison then fails while reading from that source (it answered the digest
+    check but cannot serve a platform or its layers, or one tool does not accept its
+    credentials), the comparison runs again from the next source that serves the digest.
+    Nothing from the failed attempt is kept.
   - `sources.txt` in each report records where the bytes came from. Reports, decisions and
     acceptances keep naming the pinned image.
   - The gate takes `mirrors` from the baseline (`main`), not from the change it checks.
@@ -64,7 +68,9 @@ Two settings keep the gate from failing for that reason alone:
   secret `DOCKERHUB_TOKEN`. Use a free account's personal access token with the
   "Public Repo Read-only" scope.
   - Pulls then count against that account instead of the shared address.
-  - Only the comparison step sees the token.
+  - Only the comparison step sees the token. Its registry logins go to a `DOCKER_CONFIG`
+    directory of that step, removed when the step ends, so later steps cannot read them.
+  - If only one of the two is set, the step warns and pulls anonymously.
   - Without it, the gate pulls anonymously.
 
 Whatever the source, a refused download fails the gate: no decision means no build.
