@@ -19,6 +19,7 @@ import unittest
 GATE = pathlib.Path(__file__).resolve().parents[1]
 ROOT = GATE.parent
 sys.path.insert(0, str(GATE))
+import baseline  # noqa: E402
 import decide  # noqa: E402
 import plan  # noqa: E402
 
@@ -67,13 +68,70 @@ class PinsTests(unittest.TestCase):
             plan.pins(f'FROM {APPROVED}@{A} AS a\nFROM {APPROVED}@{B}\n', 'x')
 
 
+    def test_stage_named_after_its_own_image_is_external(self):
+        with self.assertRaisesRegex(ValueError, 'not pinned by digest'):
+            plan.pins('FROM ubuntu AS ubuntu\n', 'x')
+        self.assertEqual(plan.pins(f'FROM ubuntu@{A} AS ubuntu\nFROM ubuntu\n', 'x'),
+                         {'docker.io/library/ubuntu': A})
+
+    def test_images_pulled_by_copy_and_mount_are_pins(self):
+        base = f'FROM {APPROVED}@{A} AS build\nFROM {APPROVED}@{A}\n'
+        tool = {APPROVED: A, 'docker.io/acme/tool': B}
+        for line in (f'COPY --from=acme/tool:1@{B} /x /x', f'COPY --chown=1 --from=acme/tool@{B} /x /x',
+                     f'RUN --mount=type=bind,from=acme/tool@{B},target=/t true',
+                     f'ONBUILD COPY --from=acme/tool@{B} /x /x', f'CO\\\nPY --fr\\\nom=acme/tool@{B} /x /x'):
+            with self.subTest(line=line):
+                self.assertEqual(plan.pins(base + line + '\n', 'x'), tool)
+        for line in ('COPY --from=build /x /x', 'COPY --from=0 /x /x', 'COPY a b',
+                     'RUN --mount=type=cache,target=/c true', 'RUN tool --from=other'):
+            with self.subTest(line=line):
+                self.assertEqual(plan.pins(base + line + '\n', 'x'), {APPROVED: A})
+        for line in ('COPY --from=evil:latest /x /x', 'COPY --from=9 /x /x', 'COPY --from=$X /x /x',
+                     'COPY --from="evil" /x /x', 'RUN --mount=type=bind,from=evil,target=/t true'):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                plan.pins(base + line + '\n', 'x')
+
+
+class BaselineTests(unittest.TestCase):
+    REPO = 'stefanf81/base-image-gatekeeper'
+
+    def run_of(self, sha, **changes):
+        return dict({'head_sha': sha, 'path': baseline.WORKFLOW, 'event': 'push', 'head_branch': 'main',
+                     'status': 'completed', 'conclusion': 'success', 'repository': {'full_name': self.REPO}}, **changes)
+
+    def pick(self, runs, before='3' * 40):
+        accepted = baseline.accepted_commits({'workflow_runs': runs}, self.REPO)
+        return baseline.baseline(['3' * 40, '2' * 40, '1' * 40], accepted, before)
+
+    def test_nearest_accepted_commit(self):
+        self.assertEqual(self.pick([self.run_of('1' * 40), self.run_of('3' * 40)]), '3' * 40)
+
+    def test_commits_that_did_not_pass_are_skipped(self):
+        for changes in ({'conclusion': 'failure'}, {'status': 'in_progress', 'conclusion': None},
+                        {'event': 'pull_request'}, {'head_branch': 'x'}, {'path': '.github/workflows/other.yml'},
+                        {'repository': {'full_name': 'fork/base-image-gatekeeper'}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.pick([self.run_of('3' * 40, **changes), self.run_of('1' * 40)]), '1' * 40)
+
+    def test_nothing_accepted_yet(self):
+        self.assertEqual(self.pick([]), 'none')
+        self.assertEqual(self.pick([self.run_of('9' * 40)]), 'none')     # not an ancestor
+        self.assertEqual(self.pick([], before='0' * 40), '0' * 40)
+
+    def test_malformed_input_fails(self):
+        with self.assertRaises(ValueError):
+            baseline.accepted_commits({'message': 'Not Found'}, self.REPO)
+        with self.assertRaises(ValueError):
+            baseline.baseline([], set(), 'HEAD')
+
+
 class PlanTests(unittest.TestCase):
     """Runs a copy of plan.py inside a throwaway git repository with a real history."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = pathlib.Path(self.tmp.name)
-        for rel in ('base-gate/plan.py', 'scripts/check_dockerfile_bases.py'):
+        for rel in ('base-gate/plan.py', 'base-gate/baseline.py', 'scripts/check_dockerfile_bases.py'):
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, self.repo / rel)
         self.git('init', '-q', '-b', 'main')
@@ -178,6 +236,28 @@ class PlanTests(unittest.TestCase):
                 self.write({'base-gate/config.json': json.dumps({'dockerfiles': ['example-app/Dockerfile'],
                                                                  'mirrors': mirrors})})
                 self.assertNotEqual(self.run_plan().returncode, 0)
+
+    def test_refused_pin_is_compared_again_on_the_next_push(self):
+        """Push 2 moves the pin and fails; push 3 changes something else and must still see the move."""
+        self.write({'catalog/Dockerfile.temurin': catalog(B)})
+        failed = self.commit()
+        self.write({'README.md': 'unrelated\n'})
+        self.commit()
+        run = {'head_sha': self.base, 'path': baseline.WORKFLOW, 'event': 'push', 'head_branch': 'main',
+               'status': 'completed', 'conclusion': 'success', 'repository': {'full_name': 'o/r'}}
+        runs = [dict(run, head_sha=failed, conclusion='failure'), run]
+        self.write({'.git/runs.json': json.dumps({'workflow_runs': runs})})
+        result = subprocess.run([sys.executable, '-I', 'base-gate/baseline.py', '--runs', '.git/runs.json',
+                                 '--before', failed, '--repository', 'o/r'],
+                                cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), self.base, result.stderr)
+        [c] = self.plan(result.stdout.strip())['comparisons']
+        self.assertEqual((c['old_ref'], c['new_ref']), (f'{TEMURIN}@{A}', f'{TEMURIN}@{B}'))
+
+    def test_without_any_accepted_commit_every_pin_is_new(self):
+        result = self.plan('none')
+        self.assertEqual({(c['kind'], c['old_ref'], c['new_ref']) for c in result['comparisons']},
+                         {('added', ref, ref) for ref in (f'{TEMURIN}@{A}', f'{APPROVED}@{A}')})
 
     def test_first_push_is_skipped(self):
         result = self.plan('0' * 40)
@@ -290,6 +370,31 @@ class CompareAllTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("BLOCK: linux/amd64: newly privileged (SUID/SGID) files: ['usr/bin/sneaky']", result.stdout)
         self.assertIn(f'BASE GATE FAILED for {new}', result.stderr)
+
+    def test_documented_critical_exception_works(self):
+        """The README example, with this comparison's values, must turn the block into attention."""
+        text = (GATE / 'README.md').read_text()
+        example = json.loads(text.split('"critical_exceptions": ', 1)[1].split('\n```', 1)[0])[0]
+        new = f'{TEMURIN}@{B}'
+        self.assertTrue(example['image_ref'].startswith(TEMURIN + '@sha256:'))
+        entry = dict(example, id='CVE-2026-1', package='jre', package_version='21', platform='linux/amd64',
+                     image_ref=new, expires=dt.date.today().isoformat())
+        repo = self.dir / 'repo'
+        for name in ('scripts', 'policy', 'base-gate'):
+            shutil.copytree(ROOT / name, repo / name, ignore=shutil.ignore_patterns('__pycache__'))
+        policy = json.loads((repo / 'policy/config.json').read_text())
+        (self.dir / 'bin/grype').write_text(
+            '#!/usr/bin/env bash\ncase "$*" in *candidate-*) echo \'{"matches":[{"vulnerability":{"id":"CVE-2026-1",'
+            '"severity":"Critical"},"artifact":{"name":"jre","version":"21"}}]}\' ;; *) echo \'{"matches":[]}\' ;; esac\n')
+        plan_path = self.dir / 'plan.json'
+        plan_path.write_text(json.dumps({'comparisons': [{'id': 'c1', 'old_ref': f'{TEMURIN}@{A}', 'new_ref': new}]}))
+        for exceptions, decision in (([], 'BLOCK'), ([entry], 'REVIEW')):
+            policy['critical_exceptions'] = exceptions
+            (repo / 'policy/config.json').write_text(json.dumps(policy))
+            result = subprocess.run(['bash', 'base-gate/compare_all.sh', str(plan_path), str(self.dir / 'r')],
+                                    cwd=repo, env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+            self.assertEqual(json.loads((self.dir / 'r/c1/decision.json').read_text())['decision'], decision)
 
     def test_added_image_needs_an_acceptance(self):
         ref = f'docker.io/acme/tool@{C}'
@@ -498,7 +603,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('if', self.jobs['test'])
 
     def test_gate_is_read_only_and_has_the_history(self):
-        self.assertEqual(self.gate['permissions'], {'contents': 'read', 'packages': 'read'})
+        self.assertEqual(self.gate['permissions'], {'contents': 'read', 'packages': 'read', 'actions': 'read'})
         checkout = self.gate['steps'][0]
         self.assertEqual(checkout['with']['fetch-depth'], '0')
         self.assertEqual(checkout['with']['persist-credentials'], 'false')
@@ -507,6 +612,11 @@ class WorkflowTests(unittest.TestCase):
         body = '\n'.join(s.get('run', '') for s in self.gate['steps'])
         self.assertIn('git rev-parse HEAD^1', body)
         self.assertEqual(self.gate['env']['PUSH_BEFORE'], '${{ github.event.before }}')
+        # A push is compared with the last ACCEPTED commit, never simply with the one before it.
+        self.assertNotIn('base="$PUSH_BEFORE"', body)
+        self.assertIn('base="$(python3 -I base-gate/baseline.py', body)
+        self.assertIn('branch=main&event=push&status=success', body)
+        self.assertEqual(baseline.WORKFLOW, '.github/workflows/example-app-ci.yml')
 
     def test_decision_runs_even_when_a_comparison_failed(self):
         [decide_step] = [s for s in self.gate['steps'] if 'base-gate/decide.py' in s.get('run', '')]

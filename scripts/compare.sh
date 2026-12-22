@@ -22,12 +22,13 @@ for platform in "${platforms[@]}"; do
   crane config --platform "$platform" "$CANDIDATE_REF" > "$REPORT_DIR/candidate-$suffix.config.json"
 
   # Both scans read OCI registry images pinned by digest. Do not run the image.
-  syft scan --from registry --platform "$platform" "$OLD_REF" \
+  # --config: never pick up a .syft.yaml/.grype.yaml that could hide findings.
+  syft scan --config "$SCRIPT_DIR/../policy/syft.yaml" --from registry --platform "$platform" "$OLD_REF" \
     -o "syft-json=$REPORT_DIR/old-$suffix.syft.json"
-  syft scan --from registry --platform "$platform" "$CANDIDATE_REF" \
+  syft scan --config "$SCRIPT_DIR/../policy/syft.yaml" --from registry --platform "$platform" "$CANDIDATE_REF" \
     -o "syft-json=$REPORT_DIR/candidate-$suffix.syft.json"
-  grype "sbom:$REPORT_DIR/old-$suffix.syft.json" -o json > "$REPORT_DIR/old-$suffix.grype.json"
-  grype "sbom:$REPORT_DIR/candidate-$suffix.syft.json" -o json > "$REPORT_DIR/candidate-$suffix.grype.json"
+  grype --config "$SCRIPT_DIR/../policy/grype.yaml" "sbom:$REPORT_DIR/old-$suffix.syft.json" -o json > "$REPORT_DIR/old-$suffix.grype.json"
+  grype --config "$SCRIPT_DIR/../policy/grype.yaml" "sbom:$REPORT_DIR/candidate-$suffix.syft.json" -o json > "$REPORT_DIR/candidate-$suffix.grype.json"
 
   # Layer-aware human report; not parsed into a verdict.
   # diffoci (checked with v0.1.8) exits 0 when identical and 1 BOTH when it found differences

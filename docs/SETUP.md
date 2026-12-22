@@ -177,7 +177,7 @@ to the catalog pin and approve it in `base-manual-approval`. It copies that dige
 sets the tracking tag; it refuses to run when the tag exists. Then dispatch
 `base-image-approval.yml`: the precheck answers `needed` and the digest is evaluated against
 itself. No diff can show anything then, so `scripts/evaluate.py` lists the image's absolute
-SUID/SGID files, world-writable paths, symlinks into watched locations and Critical/High
+SUID/SGID files, files with capabilities, world-writable paths, symlinks into watched locations and Critical/High
 findings as review reasons (shown in the evaluate job summary). Review those before you approve
 `promote`, which signs a record with the current fingerprint. Only that record lets
 applications build on it. To start over (approval key rotated, baseline older than

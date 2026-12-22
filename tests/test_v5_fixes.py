@@ -417,7 +417,7 @@ class Finding5SettingsAuditTests(unittest.TestCase):
                    'rules': [{'type': 'pull_request', 'parameters': {'required_approving_review_count': 1,
                                                                     'dismiss_stale_reviews_on_push': True}},
                              {'type': 'required_status_checks',
-                              'parameters': {'required_status_checks': [{'context': 'unit-tests'}]}},
+                              'parameters': {'required_status_checks': [{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]}},
                              {'type': 'deletion'}]}
         ruleset.update(extra)
         return ruleset

@@ -142,7 +142,7 @@ class SoloAuditTests(unittest.TestCase):
                 'conditions': {'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}},
                 'rules': [{'type': 'pull_request', 'parameters': {'required_approving_review_count': 0}},
                           {'type': 'required_status_checks',
-                           'parameters': {'required_status_checks': [{'context': 'unit-tests'}]}},
+                           'parameters': {'required_status_checks': [{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]}},
                           {'type': 'deletion'}]}
         return {'workflow_permissions': {'default_workflow_permissions': 'read',
                                          'can_approve_pull_request_reviews': False},
@@ -192,7 +192,7 @@ class SoloAuditTests(unittest.TestCase):
             s = self.solo()
             s['rulesets'].pop()                                   # no main ruleset: classic protection only
             s['main_branch_protection'] = {
-                'required_status_checks': {'checks': [{'context': 'unit-tests'}]},
+                'required_status_checks': {'checks': [{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]},
                 'enforce_admins': {'enabled': True},
                 'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}}
             s['main_branch_protection']['required_pull_request_reviews'] = reviews

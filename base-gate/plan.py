@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Plan the CI base-image gate: which digest-pinned base images does this change move?
 
-The baseline is the commit the change lands on: for a pull request the first parent of the
-merge commit actions/checkout tests (the current main), for a push to main the commit before
-the push (`github.event.before`). The candidate is the checked-out working tree.
+The baseline is the last accepted commit: for a pull request the first parent of the merge
+commit actions/checkout tests (the current main), for a push to main the newest earlier commit
+whose push run of the CI workflow succeeded (base-gate/baseline.py). The candidate is the
+checked-out working tree.
 
 For every Dockerfile listed in base-gate/config.json at the baseline OR at the candidate (so
-a change cannot stop the gate from watching a file by dropping it from the list), the FROM
-images are read and paired by repository:
+a change cannot stop the gate from watching a file by dropping it from the list), the external
+images (FROM, COPY --from=, RUN --mount=from=) are read and paired by repository:
   * changed  - same repository, different digest: compare old -> new;
   * added    - a repository with no baseline pin: compare the image with itself, so
                scripts/evaluate.py's self-comparison mode reports its absolute findings
@@ -21,13 +22,14 @@ itself. compare_all.sh uses the first one that serves exactly the pinned digest,
 saves registry downloads (Docker Hub limits anonymous pulls) but can never change what is
 compared. The plan's refs, and so every report and acceptance, keep naming the pinned image.
 
-Every external FROM must be pinned by digest; an unpinned one cannot be compared and fails
+Every external image must be pinned by digest; an unpinned one cannot be compared and fails
 the plan. Stage names and `scratch` are skipped. Nothing is compared when there is no
 baseline: on the first push (`before` is all zeros), or when the baseline commit has no
 base-gate/config.json yet (the change introduces the gate). A candidate without the config
-fails.
+fails. With `--base-rev none` (earlier commits exist, but none ever passed) every pin counts
+as added.
 
-Usage: plan.py --base-rev SHA [--config base-gate/config.json] [--output plan.json]
+Usage: plan.py --base-rev SHA|none [--config base-gate/config.json] [--output plan.json]
 """
 import argparse
 import json
@@ -38,10 +40,11 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from check_dockerfile_bases import logical_instructions  # noqa: E402
+from check_dockerfile_bases import logical_instructions, read_dockerfile  # noqa: E402
 
 SHA = re.compile(r'^[0-9a-f]{40}$')
 NO_BASE = '0' * 40
+NONE_ACCEPTED = 'none'   # printed by baseline.py: no earlier commit ever passed
 CONFIG = 'base-gate/config.json'
 DOCKERFILE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_./-]*$')
 DIGEST = re.compile(r'^sha256:[0-9a-f]{64}$')
@@ -75,25 +78,59 @@ def normalise(image):
     return f'{registry}/{"/".join(path)}', digest
 
 
+def external_sources(tokens, where):
+    """Values of `COPY --from=` and `RUN --mount=...,from=` in one split instruction."""
+    if tokens[0].upper() == 'ONBUILD':
+        tokens = tokens[1:]
+    keyword = tokens[0].upper() if tokens else ''
+    if keyword not in ('COPY', 'RUN'):
+        return []
+    found = []
+    for flag in tokens[1:]:
+        if not flag.startswith('--'):
+            break
+        name, _, value = flag.partition('=')
+        if re.search(r'["\'\\`]', flag):
+            raise ValueError(f'{where}: cannot read the {keyword} flag {flag!r}')
+        if keyword == 'COPY' and name.lower() == '--from':
+            found.append(value)
+        elif keyword == 'RUN' and name.lower() == '--mount':
+            found += [option.split('=', 1)[1] for option in value.split(',')
+                      if option.lower().startswith('from=')]
+    return found
+
+
 def pins(text, where):
-    """{repository: digest} for every external FROM of one Dockerfile."""
-    result, stages = {}, set()
-    for number, instruction in logical_instructions(text):
-        tokens = instruction.split()
-        if tokens[0].upper() != 'FROM':
-            continue
-        args = [t for t in tokens[1:] if not t.startswith('--')]
-        if not args or '$' in args[0]:
-            raise ValueError(f'{where} line {number}: cannot read the FROM image')
-        image = args[0]
-        if len(args) >= 3 and args[1].lower() == 'as':
-            stages.add(args[2].lower())
-        if image.lower() in stages or image == 'scratch':
-            continue
+    """{repository: digest} for every external image of one Dockerfile: FROM, COPY --from=
+    and RUN --mount=from=."""
+    result, stages, stage_count = {}, set(), 0
+
+    def add(image, number):
+        if not image or '$' in image:
+            raise ValueError(f'{where} line {number}: cannot read the image name {image!r}')
         repository, digest = normalise(image)
         if result.get(repository, digest) != digest:
             raise ValueError(f'{where}: {repository} is pinned to two different digests')
         result[repository] = digest
+
+    for number, instruction in logical_instructions(text):
+        tokens = instruction.split()
+        if tokens[0].upper() != 'FROM':
+            for source in external_sources(tokens, f'{where} line {number}'):
+                index = source.isascii() and source.isdigit() and int(source) < stage_count
+                if not index and source.lower() not in stages:
+                    add(source, number)
+            continue
+        args = [t for t in tokens[1:] if not t.startswith('--')]
+        if not args:
+            raise ValueError(f'{where} line {number}: cannot read the FROM image')
+        # Look the image up BEFORE registering this stage's own name: in
+        # `FROM ubuntu AS ubuntu` the image is external.
+        if args[0].lower() not in stages and args[0] != 'scratch':
+            add(args[0], number)
+        if len(args) >= 3 and args[1].lower() == 'as':
+            stages.add(args[2].lower())
+        stage_count += 1
     return result
 
 
@@ -134,13 +171,15 @@ def plan(base_rev, config_path=CONFIG):
     if base_rev == NO_BASE:
         return {'base': None, 'skipped': 'no previous commit to compare with (first push)',
                 'comparisons': [], 'unchanged': [], 'removed': []}
-    if not SHA.fullmatch(base_rev or ''):
-        raise ValueError('--base-rev must be a full lowercase 40-hex commit SHA')
-    check = subprocess.run(['git', 'cat-file', '-e', f'{base_rev}^{{commit}}'], cwd=ROOT, capture_output=True)
-    if check.returncode != 0:
-        raise ValueError(f'baseline commit {base_rev} is not in this clone (fetch-depth: 0 needed)')
+    accepted = base_rev != NONE_ACCEPTED
+    if accepted:
+        if not SHA.fullmatch(base_rev or ''):
+            raise ValueError('--base-rev must be a full lowercase 40-hex commit SHA')
+        check = subprocess.run(['git', 'cat-file', '-e', f'{base_rev}^{{commit}}'], cwd=ROOT, capture_output=True)
+        if check.returncode != 0:
+            raise ValueError(f'baseline commit {base_rev} is not in this clone (fetch-depth: 0 needed)')
     head_config = (ROOT / config_path).read_text()   # deleting the config fails closed here
-    base_config = git_show(base_rev, config_path)
+    base_config = git_show(base_rev, config_path) if accepted else '{"dockerfiles": []}'
     files = set(dockerfiles(head_config, 'candidate config'))
     mirrors(head_config)   # validate the candidate's mirrors too, so a bad entry fails its PR
     # Sources come from the baseline config: a change cannot redirect its own comparison.
@@ -155,9 +194,9 @@ def plan(base_rev, config_path=CONFIG):
     files |= set(dockerfiles(base_config, 'baseline config'))
     comparisons, unchanged, removed = {}, [], []
     for path in sorted(files):
-        old_text = git_show(base_rev, path)
+        old_text = git_show(base_rev, path) if accepted else None
         new_file = ROOT / path
-        new_text = new_file.read_text() if new_file.is_file() else None
+        new_text = read_dockerfile(new_file) if new_file.is_file() else None
         if old_text is None and new_text is None:
             raise ValueError(f'{path} is listed in {config_path} but exists in neither commit')
         old = pins(old_text, f'{path} (baseline)') if old_text is not None else {}
