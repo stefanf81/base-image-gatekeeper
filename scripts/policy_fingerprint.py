@@ -14,7 +14,8 @@ builds. Application consumption also requires the currently trusted policy finge
 The precheck likewise requires that current fingerprint before skipping an update.
 
 Covered:
-  * BASE_FILES - the base workflow, the scripts it runs, the tool installer and its lock.
+  * BASE_FILES - the base workflow, the scripts it runs, the scanner configs, the tool
+    installer and its lock.
     tests/test_v5_fixes.py checks this list is closed under "one file references another".
   * the base view of policy/config.json: everything except application-only settings
     (`verification_max_age_minutes`, and exceptions that cannot match a base candidate:
@@ -40,6 +41,8 @@ BASE_FILES = (
     'ci/require_ghcr_config.sh',
     'ci/require_tools.sh',
     'ci/toolchain.lock.json',
+    'policy/grype.yaml',
+    'policy/syft.yaml',
     'scripts/approval_record.py',
     'scripts/check_approval_attestation.py',
     'scripts/compare.sh',

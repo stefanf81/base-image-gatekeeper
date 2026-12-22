@@ -17,8 +17,8 @@ FAIL (exit 1) when:
   * a reviewer environment has no required reviewers or allows self-review;
   * no ACTIVE ruleset restricts creation of branches AND of tags (~ALL) without a broad
     bypass, so any writer could start a modified workflow;
-  * main is not demonstrably protected by required PR review and mandatory CI checks that
-    nobody can bypass.
+  * main is not demonstrably protected by required PR review and the mandatory CI checks
+    `unit-tests`, `base-image-gate` and `test`, all three by name, that nobody can bypass.
 
 Bypass lists ARE judged:
   * A ruleset only counts as evidence when its `bypass_actors` list is in the API answer.
@@ -60,6 +60,8 @@ ENVIRONMENTS = (
     'release-gate',   # PoC: the release gate's signing key (release-gate.yml)
 )
 REVIEWER_ENVIRONMENTS = ('base-manual-approval', 'application-high-cve-review')
+# CI jobs that must be required on main: security-pr.yml (unit-tests), example-app-ci.yml (rest).
+REQUIRED_CHECKS = ('unit-tests', 'base-image-gate', 'test')
 ADMIN_REPOSITORY_ROLE_ID = 5   # built-in "admin" repository role in ruleset bypass lists
 MANUAL = (
     'CODEOWNERS covers .github/workflows/, ci/, scripts/ and policy/ with required review.',
@@ -107,8 +109,8 @@ def audit(settings, allow_self_approval=False):
     hint = (f' ({len(unreadable)} active ruleset(s) ignored: bypass list not readable with this token)'
             if unreadable else '')
     if not _main_is_protected(settings, min_approvals=0 if allow_self_approval else 1):
-        failures.append('main branch update protection missing: require PR reviews and status checks '
-                        'with no bypass' + hint)
+        failures.append('main branch update protection missing: require PR reviews and the status checks '
+                        f'{", ".join(REQUIRED_CHECKS)} with no bypass' + hint)
     for target in ('branch', 'tag'):
         if not any(_restricts_creation(r, target) for r in settings.get('rulesets') or []):
             plural = 'branches' if target == 'branch' else 'tags'
@@ -163,6 +165,12 @@ def _main_ruleset(rule):
     return covers and not excluded_main
 
 
+def _has_required_checks(checks):
+    """`checks`: [{'context': name}, ...] or plain names. Other checks may be required as well."""
+    names = {c.get('context') if isinstance(c, dict) else c for c in checks or []}
+    return names.issuperset(REQUIRED_CHECKS)
+
+
 def _main_is_protected(settings, min_approvals=1):
     # A ruleset with a `creation` rule does not protect updates to an existing branch.
     # Require active protection of both PR review and CI status checks, and refuse bypass
@@ -178,7 +186,7 @@ def _main_is_protected(settings, min_approvals=1):
                 and pr.get('required_approving_review_count', 0) >= min_approvals
                 and (pr.get('required_approving_review_count', 0) == 0
                      or pr.get('dismiss_stale_reviews_on_push', False))
-                and checks.get('required_status_checks')
+                and _has_required_checks(checks.get('required_status_checks'))
                 and kinds.get('deletion') is not None):
             return True
     # Strict alternative: configured and enforced legacy branch protection API.
@@ -193,7 +201,8 @@ def _main_is_protected(settings, min_approvals=1):
             and reviews.get('required_approving_review_count', 0) >= min_approvals
             and (reviews.get('required_approving_review_count', 0) == 0
                  or reviews.get('dismiss_stale_reviews', False))
-            and (statuses.get('checks') or statuses.get('contexts')) and enforced
+            and _has_required_checks((statuses.get('checks') or []) + (statuses.get('contexts') or []))
+            and enforced
             and (branch.get('allow_force_pushes') or {}).get('enabled') is not True
             and (branch.get('allow_deletions') or {}).get('enabled') is not True):
         return True

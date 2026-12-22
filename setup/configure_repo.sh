@@ -82,8 +82,13 @@ set_variable RELEASE_GATE_SCHEMA https://example.org/verified-release/v1
 set_variable RELEASE_REQUIRED_CHECKS tests
 
 step '3. Repository secrets (public keys only)'
-b64 "$KEY_DIR/approval.pub" | gh secret set APPROVAL_PUBKEY_B64 --repo "$REPO" && echo APPROVAL_PUBKEY_B64
-b64 "$KEY_DIR/gate.pub" | gh secret set RELEASE_GATE_PUBKEY_B64 --repo "$REPO" && echo RELEASE_GATE_PUBKEY_B64
+repo_secret() {   # repo_secret NAME FILE
+  # Not `... && echo`: set -e ignores a failure on the left of `&&`.
+  b64 "$2" | gh secret set "$1" --repo "$REPO" || die "could not save the secret $1"
+  echo "$1"
+}
+repo_secret APPROVAL_PUBKEY_B64 "$KEY_DIR/approval.pub"
+repo_secret RELEASE_GATE_PUBKEY_B64 "$KEY_DIR/gate.pub"
 
 step '4. Environments (deployable from main only)'
 ME_ID="$(gh api user --jq .id)"

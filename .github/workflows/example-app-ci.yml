@@ -2,7 +2,7 @@ name: Example app tests (no publishing secrets)
 
 # Two jobs, on every pull request and every push to main:
 #   base-image-gate  compares every digest-pinned base image (base-gate/config.json) of this
-#                    commit with the one on main and FAILS on block or attention findings
+#                    commit with the last accepted one on main and FAILS on block or attention findings
 #                    (base-gate/README.md). Unchanged pins cost a few seconds.
 #   test             builds and tests example-app/; needs the gate, so a failed gate fails
 #                    the build.
@@ -30,6 +30,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read   # which earlier commits passed this workflow (baseline of a push)
     env:
       GHCR_HOST: ghcr.io
       GHCR_USER: ${{ github.actor }}
@@ -45,14 +46,26 @@ jobs:
       - name: Plan (which base-image pins does this change move?)
         id: plan
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Pull request: actions/checkout tests the merge commit; its first parent is the
-          # main it would land on. Push to main: the commit before the push.
+          # main it would land on. Push to main: the last earlier commit whose push run of this
+          # workflow SUCCEEDED, not simply the commit before the push: a refused pin must not
+          # become the accepted baseline of the next push (base-gate/baseline.py).
           if [[ "$EVENT_NAME" == pull_request ]]; then
             base="$(git rev-parse HEAD^1)"
           else
-            base="$PUSH_BEFORE"
+            runs="repos/$GITHUB_REPOSITORY/actions/workflows/example-app-ci.yml/runs"
+            for attempt in 1 2 3; do
+              if gh api "$runs?branch=main&event=push&status=success&per_page=100" > "$RUNNER_TEMP/runs.json"; then break; fi
+              [[ "$attempt" != 3 ]] || { echo 'cannot read the earlier runs of this workflow' >&2; exit 1; }
+              sleep 5
+            done
+            base="$(python3 -I base-gate/baseline.py --runs "$RUNNER_TEMP/runs.json" \
+              --before "$PUSH_BEFORE" --repository "$GITHUB_REPOSITORY")"
+            echo "Baseline: $base"
           fi
           python3 -I base-gate/plan.py --base-rev "$base" --output "$RUNNER_TEMP/plan.json"
           count="$(jq '.comparisons | length' "$RUNNER_TEMP/plan.json")"

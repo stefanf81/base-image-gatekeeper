@@ -5,13 +5,15 @@ Prints one `repository@sha256:...` reference per unique base image. With
 --final-base-output, also writes the root base of the FINAL stage (used by the publisher to
 check that the built image's layers really start with that approved base).
 
-The Dockerfile is parsed into logical instructions first: comment lines are dropped, line
-continuations (backslash, or backtick with `# escape=`` `) are joined and heredoc bodies are
-skipped, so splitting an instruction over several lines does not hide it. Rejected:
+The Dockerfile is parsed into logical instructions first, with BuildKit's own rules for parser
+directives, line continuations and heredocs (logical_instructions): if this script joined or
+skipped a line that Docker executes, that line could pull in anything unseen. Text whose
+reading is uncertain is refused rather than guessed. Rejected:
   * external frontends (`# syntax=`), build-arg substitution in FROM,
   * ALL ADD instructions (including variable, URL, Git and ONBUILD forms),
   * COPY from external images, variable-expanded COPY sources, unknown instructions,
-  * RUN --mount / --network / --security (they can import content or widen the sandbox).
+  * RUN --mount / --network / --security (they can import content or widen the sandbox),
+  * control characters, and `<<` next to quoting or `${...}` that cannot be read reliably.
 This is still not a full BuildKit parser: keep a pinned frontend and restricted builder too.
 
 Copy this file into the trusted central CI repository; never use an application's copy for
@@ -23,58 +25,141 @@ import re
 
 APPROVED_IMAGE = (r'(?P<repo>{prefix}[a-z0-9]+(?:[._/-][a-z0-9]+)*)'
                   r'(?::[\w][\w.-]{{0,127}})?@(?P<digest>sha256:[0-9a-f]{{64}})')
-DIRECTIVE = re.compile(r'^#\s*([a-zA-Z]+)\s*=\s*(\S+)\s*$')
-HEREDOC = re.compile(r'<<(-?)(["\']?)([A-Za-z_][A-Za-z0-9_]*)\2')
+DIRECTIVE = re.compile(r'^#\s*([a-zA-Z][a-zA-Z0-9]*)\s*=\s*(.+?)\s*$')
+KNOWN_DIRECTIVES = ('syntax', 'escape', 'check')
+# Anything Docker and Python might treat differently as a line end or as white space.
+CONTROL = re.compile('[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]')
+HEREDOC = re.compile(r'[0-9]*<<(-?)([^<]*)')
+HEREDOC_NAME = re.compile(r'(["\']?)([A-Za-z0-9_.-]+)\1')
+HEREDOC_INSTRUCTIONS = ('RUN', 'COPY', 'ADD')
 COPY_FLAGS_OK = ('--chown=', '--chmod=', '--link', '--parents', '--exclude=')
 ALLOWED_INSTRUCTIONS = {'FROM', 'ARG', 'RUN', 'COPY', 'ENV', 'LABEL', 'WORKDIR', 'USER',
                         'EXPOSE', 'VOLUME', 'STOPSIGNAL', 'CMD', 'ENTRYPOINT',
                         'HEALTHCHECK', 'SHELL'}
 
 
+def _continuation(escape):
+    # BuildKit: the last non-blank character continues the line only if the character before
+    # it is not the escape character too (`RUN echo a\\` ends there).
+    e = re.escape(escape)
+    return re.compile(f'(?:(?<=[^{e}])|^){e}[ \\t]*$')
+
+
+def _shell_words(line, number):
+    """Split like BuildKit's lexer, keeping quotes and escapes, so a quoted `<<` stays visible."""
+    words, word, quote, i = [], '', '', 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == '\\' and quote == '"' and i + 1 < len(line):
+                word += c
+                i += 1
+                c = line[i]
+            elif c == quote:
+                quote = ''
+        elif c in ' \t':
+            if word:
+                words.append(word)
+            word = ''
+            i += 1
+            continue
+        elif c == '\\' and i + 1 < len(line):
+            word += c
+            i += 1
+            c = line[i]
+        elif c in '"\'':
+            quote = c
+        elif re.match('<<[ \t]', line[i:]):
+            # Whether `<< EOF` starts a heredoc depends on the BuildKit version.
+            raise ValueError(f'line {number}: write a heredoc as <<NAME, without white space')
+        word += c
+        i += 1
+    if quote:
+        raise ValueError(f'line {number}: cannot read "<<" in an instruction with an unclosed quote')
+    return words + ([word] if word else [])
+
+
+def _heredocs(instruction, number):
+    """[(strip leading tabs, terminator)] of one instruction, with BuildKit's rules.
+
+    Only RUN, COPY and ADD (also under ONBUILD) take heredocs, and only as a word of their own:
+    `LABEL x=<<EOF` and `RUN echo "<<EOF"` have none, so the lines after them are instructions."""
+    if '<<' not in instruction:
+        return []
+    tokens = instruction.split()
+    if tokens[0].upper() == 'ONBUILD':
+        tokens = tokens[1:]
+    if not tokens or tokens[0].upper() not in HEREDOC_INSTRUCTIONS:
+        return []
+    if '${' in instruction or any(c.isspace() and c not in ' \t' for c in instruction):
+        raise ValueError(f'line {number}: cannot read "<<" next to ${{...}} or unusual white space')
+    found = []
+    for word in _shell_words(instruction, number):
+        match = HEREDOC.fullmatch(word)
+        if not match or not match[2]:
+            continue
+        name = HEREDOC_NAME.fullmatch(match[2])
+        if not name:
+            raise ValueError(f'line {number}: cannot read the heredoc name in {word!r}')
+        found.append((bool(match[1]), name[2]))
+    arguments = [t for t in tokens[1:] if not t.startswith('--')]
+    if found and arguments[0].startswith('['):
+        raise ValueError(f'line {number}: heredoc in what may be a JSON-form instruction')
+    return found
+
+
 def logical_instructions(text):
-    """Yield (first_line_number, instruction_text) with continuations joined."""
-    escape = '\\'
-    lines = text.splitlines()
-    i, in_directives = 0, True
+    """Yield (first_line_number, instruction_text) with continuations joined, as BuildKit does."""
+    lines = [line.rstrip('\r') for line in text.removeprefix('\ufeff').split('\n')]
+    for number, line in enumerate(lines, 1):
+        if CONTROL.search(line):
+            raise ValueError(f'line {number}: control characters are not permitted')
+    continuation = _continuation('\\')
+    i, in_directives, seen = 0, True, set()
     while i < len(lines):
-        raw = lines[i]
-        stripped = raw.strip()
+        stripped = lines[i].strip()
         if re.match(r'^#\s*syntax\s*=', stripped, re.IGNORECASE):
             raise ValueError(f'line {i + 1}: external Dockerfile frontend (# syntax=) is not permitted')
         if in_directives:
+            # Directives end at the first line that is not a KNOWN one: after `# note=a`,
+            # `# escape=` is an ordinary comment.
             m = DIRECTIVE.match(stripped)
-            if m and m.group(1).lower() == 'escape':
-                if m.group(2) not in ('\\', '`'):
-                    raise ValueError(f'line {i + 1}: unsupported escape character {m.group(2)!r}')
-                escape = m.group(2)
-                i += 1
-                continue
-            if not m:
+            name = m.group(1).lower() if m else None
+            if name not in KNOWN_DIRECTIVES:
                 in_directives = False
+            elif name in seen:
+                raise ValueError(f'line {i + 1}: repeated parser directive {name!r}')
+            else:
+                seen.add(name)
+                if name == 'escape':
+                    if m.group(2) not in ('\\', '`'):
+                        raise ValueError(f'line {i + 1}: unsupported escape character {m.group(2)!r}')
+                    continuation = _continuation(m.group(2))
         if not stripped or stripped.startswith('#'):
             i += 1
             continue
         start = i + 1
-        parts = []
+        instruction, line = '', lines[i].lstrip()
         while True:
-            line = lines[i].rstrip()
-            if line.endswith(escape):
-                parts.append(line[:-1])
-                i += 1
-                # Comment and empty lines inside a continuation are dropped by Docker too.
-                while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith('#')):
-                    if re.match(r'^#\s*syntax\s*=', lines[i].strip(), re.IGNORECASE):
-                        raise ValueError(f'line {i + 1}: external Dockerfile frontend is not permitted')
-                    i += 1
-                if i >= len(lines):
-                    break
-                continue
-            parts.append(line)
             i += 1
-            break
-        instruction = ' '.join(p.strip() for p in parts)
+            joined = continuation.search(line)
+            instruction += line[:joined.start()] if joined else line
+            if not joined:
+                break
+            # Comment and empty lines inside a continuation are dropped by Docker too.
+            while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith('#')):
+                if re.match(r'^#\s*syntax\s*=', lines[i].strip(), re.IGNORECASE):
+                    raise ValueError(f'line {i + 1}: external Dockerfile frontend is not permitted')
+                i += 1
+            if i >= len(lines):
+                break
+            line = lines[i]
+        instruction = instruction.strip()
+        # Also refuses the other ways to select a frontend: `// syntax=` and a JSON document.
+        if not re.match(r'[A-Za-z]+(?:[ \t]|$)', instruction):
+            raise ValueError(f'line {start}: not a Dockerfile instruction')
         # Skip heredoc bodies so their content is not parsed as instructions.
-        for strip_tabs, _quote, delimiter in HEREDOC.findall(instruction):
+        for strip_tabs, delimiter in _heredocs(instruction, start):
             while i < len(lines):
                 body = lines[i].lstrip('\t') if strip_tabs else lines[i]
                 i += 1
@@ -83,6 +168,11 @@ def logical_instructions(text):
             else:
                 raise ValueError(f'line {start}: unterminated heredoc {delimiter!r}')
         yield start, instruction
+
+
+def read_dockerfile(path):
+    """Decoded without newline translation: a lone carriage return is no line end for Docker."""
+    return pathlib.Path(path).read_bytes().decode()
 
 
 def _flags(tokens):
@@ -203,7 +293,7 @@ def main():
     p.add_argument('--final-base-output', help='write the final stage root base reference here')
     args = p.parse_args()
     try:
-        result = analyse(pathlib.Path(args.dockerfile).read_text(), args.approved_prefix)
+        result = analyse(read_dockerfile(args.dockerfile), args.approved_prefix)
     except ValueError as e:
         raise SystemExit(f'ERROR: {e}')
     if args.final_base_output:

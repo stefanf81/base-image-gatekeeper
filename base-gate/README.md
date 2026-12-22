@@ -2,7 +2,7 @@
 
 Part of the example app's CI (`.github/workflows/example-app-ci.yml`, job `base-image-gate`).
 On every pull request and every push to `main` it checks whether the change moves a
-digest-pinned base image. If it does, it scans the new image against the one pinned on
+digest-pinned base image. If it does, it scans the new image against the last accepted one on
 `main` and **fails the build** when the new image triggers a gate. The `test` job needs this
 job, so a failed gate means no build. The release gate (`release-gate/`) only grants a commit
 whose push run of this workflow succeeded, so a failed gate also blocks the release.
@@ -19,9 +19,15 @@ the gate from watching a Dockerfile by deleting it from the list.
 | | Baseline (accepted) | Candidate |
 | --- | --- | --- |
 | Pull request | `main` the PR would land on: first parent of the merge commit that `actions/checkout` tests | the merge commit |
-| Push to `main` | the commit before the push (`github.event.before`) | the pushed commit |
+| Push to `main` | the newest earlier commit on `main` whose push run of this workflow succeeded (`baseline.py`) | the pushed commit |
 
-`plan.py` reads every `FROM` and pairs the pins by repository:
+The commit just before a push is not good enough as a baseline. If its run failed, its refused
+pin would look "unchanged" to the next push. So a refused pin is compared again on every push
+until it is accepted, reverted, or a run passes. A run that failed for another reason (say, a
+Maven download) only means that the next push compares a little more.
+
+`plan.py` reads every external image (`FROM`, `COPY --from=`, `RUN --mount=…,from=`) and pairs
+the pins by repository:
 
 | Pin | What happens |
 | --- | --- |
@@ -29,11 +35,12 @@ the gate from watching a Dockerfile by deleting it from the list.
 | changed digest | old → new compared with the kit's engine |
 | new repository | the image is compared with itself (see below) |
 | removed | reported only |
-| not pinned by digest, or `FROM $VAR` | the plan fails |
+| not pinned by digest, or a variable (`FROM $VAR`) | the plan fails |
 
 The gate skips when there is no baseline: on the first push to a new repository, or when the
 baseline commit has no `base-gate/config.json` yet (the change introduces the gate). Deleting
-the config fails the gate.
+the config fails the gate. If earlier commits exist but none ever passed, every pin counts as
+a new repository.
 
 `compare_all.sh` runs, for each moved pin:
 1. it picks where to read each image from (see below), using only a source that serves
@@ -79,16 +86,17 @@ Whatever the source, a refused download fails the gate: no decision means no bui
 
 | Finding class (from `evaluate.py`) | Examples | Gate |
 | --- | --- | --- |
-| block | new Critical CVE, newly SUID/SGID file, system directory made world-writable, `ONBUILD`, platform drift | **fail**; cannot be accepted here |
+| block | new Critical CVE, newly SUID/SGID file, new or changed Linux file capabilities, system directory made world-writable, `/` world-writable or not owned by root, `ONBUILD`, platform drift | **fail**; cannot be accepted here |
 | attention | new High CVE, changed config field (`User`, `Entrypoint`, …), unexplained new/changed code, files in watched paths, suspicious symlinks, added/removed packages, downgrades | **fail**, unless accepted (below) |
 | routine | version bumps, explained code changes, unverified upstream signature/provenance | reported only |
 
 A new repository is compared with itself. `evaluate.py` then runs in its self-comparison
 mode: it adds an attention reason and lists the image's absolute findings (SUID/SGID files,
-world-writable paths, Critical/High CVEs). A new base image therefore always needs an
+files with capabilities, world-writable paths, Critical/High CVEs). A new base image therefore always needs an
 acceptance.
 
-The run page shows every reason in the job summary. The full reports are uploaded as the
+The run page shows every reason in the job summary. A reason shows at most 15 entries and says
+how many more there are; `decision.json` has the complete lists. The full reports are uploaded as the
 `base-image-gate-evidence` artifact.
 
 ## Accepting attention findings
@@ -108,10 +116,38 @@ Review the findings, then add an entry to `config.json` in the same pull request
   `expires` (at most 90 days ahead). Expired entries are ignored and can be deleted.
 - It never covers a block. A new Critical CVE can only be excepted by the kit's scoped
   `policy/config.json` → `critical_exceptions`; that turns it into an attention finding, which
-  then needs an acceptance too. Use `base_image_ref`, not `image_ref`: in a single repository
-  `image_ref` no longer reproduces across commits.
+  then needs an acceptance too. See "Excepting a new Critical CVE" below.
 - The push run after the merge compares the same pins again, so keep the entry until that
   run (and the release) has passed.
+
+### Excepting a new Critical CVE
+
+An entry matches only the exact image a check looks at. This gate looks at the pinned image, so
+name exactly that one in `image_ref` (`base_image_ref` has no effect here):
+
+```json
+"critical_exceptions": [
+  {"id": "CVE-2026-12345", "package": "libfoo", "package_version": "1.2-3",
+   "platform": "linux/amd64",
+   "image_ref": "docker.io/library/eclipse-temurin@sha256:<new digest>",
+   "approved_by": "<github login>",
+   "reason": "No fix yet; not reachable from the JRE",
+   "expires": "2026-12-31"}
+]
+```
+
+The same digest is checked again under other names, and each check needs its own entry:
+
+| Check | Field and image |
+| --- | --- |
+| this gate, `catalog/Dockerfile.temurin` | `image_ref`: `docker.io/library/eclipse-temurin@…` |
+| base approval | `image_ref`: `ghcr.io/<ns>/quarantine/eclipse-temurin@…` |
+| this gate, `example-app/Dockerfile` | `image_ref`: `ghcr.io/<ns>/approved/eclipse-temurin@…` |
+| application release | `base_image_ref`: `ghcr.io/<ns>/approved/eclipse-temurin@…` |
+
+Repeat the entries for every affected platform. The `ghcr.io/<ns>/approved/…` entry may carry both
+fields. Entries with an `image_ref` like these change the base policy fingerprint, so the
+base image is evaluated and approved again.
 
 ## Limits (PoC)
 
@@ -131,7 +167,7 @@ Review the findings, then add an entry to `config.json` in the same pull request
 
 Run `python3 -m unittest discover -s base-gate/tests` (needs python3, git and bash; a few
 seconds). The tests cover:
-- the planner, against a real temporary git history;
+- the baseline choice and the planner, against a real temporary git history;
 - `compare_all.sh` with the kit's real `compare.sh` and `evaluate.py` against stub
   crane/syft/grype/diffoci;
 - the decision rules;

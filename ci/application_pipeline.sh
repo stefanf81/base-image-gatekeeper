@@ -127,8 +127,9 @@ scan() {
     --image-layers publish-evidence/image-layers.json --base-config publish-evidence/final-base-config.json
   python3 -I ci/check_additive_layers.py "$tar" --base-config publish-evidence/final-base-config.json \
     --output publish-evidence/layer-overlay.json
-  syft scan "docker-archive:$tar" -o cyclonedx-json=publish-evidence/app-sbom.json
-  grype "docker-archive:$tar" -o json > publish-evidence/application-grype.json
+  # --config: never pick up a .syft.yaml/.grype.yaml that could hide findings.
+  syft scan --config policy/syft.yaml "docker-archive:$tar" -o cyclonedx-json=publish-evidence/app-sbom.json
+  grype --config policy/grype.yaml "docker-archive:$tar" -o json > publish-evidence/application-grype.json
   # The digest crane push WILL produce for this archive; the push job must reproduce it exactly.
   expected="$(crane digest --tarball "$tar")"
   [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
@@ -222,8 +223,8 @@ rescan() {
     --base-config publish-evidence/independent-base-config.json \
     --output publish-evidence/independent-layer-overlay.json
   rm -f "$RUNNER_TEMP/promoted.tar"
-  grype db update
-  grype "registry:$image" --platform "$platform" -o json > publish-evidence/independent-grype.json
+  grype db update --config policy/grype.yaml
+  grype --config policy/grype.yaml "registry:$image" --platform "$platform" -o json > publish-evidence/independent-grype.json
 }
 
 issue_verifier() {

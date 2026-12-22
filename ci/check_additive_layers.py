@@ -88,7 +88,7 @@ def _norm(name):
     name = name.rstrip('/')
     if not name or name == '.':
         return ''
-    if len(name.encode('utf-8')) > MAX_PATH_LENGTH:
+    if len(name.encode('utf-8', 'surrogateescape')) > MAX_PATH_LENGTH:
         raise BudgetExceeded('layer path exceeds permitted length')
     parts = name.split('/')
     if any(p in ('', '.', '..') for p in parts):

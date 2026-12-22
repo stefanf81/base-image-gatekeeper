@@ -1,0 +1,4 @@
+# The only Grype configuration the pipelines use: every call passes `--config policy/grype.yaml`.
+# With an explicit file Grype no longer looks for .grype.yaml in the working directory or the
+# home directory, where ignore rules could hide findings without a policy change.
+# Empty = the pinned version's defaults. This file is part of the base policy fingerprint.

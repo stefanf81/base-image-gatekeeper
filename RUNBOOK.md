@@ -225,6 +225,7 @@ These are optional for a green run, but required for `ci/audit_repo_settings.py`
   - *Restrict deletions*;
   - an **empty** bypass list.
 
+  The audit fails unless all three checks are required under exactly these names.
   From then on, every change goes through a pull request, and a pull request that moves a base
   image without passing the gate cannot be merged.
 
@@ -257,8 +258,8 @@ GH_TOKEN="$(gh auth token)" python3 ci/audit_repo_settings.py --repo stefanf81/b
   - the two routine ones ("No verified upstream publisher signature", "No independently
     validated upstream build provenance");
   - "Candidate is the approved baseline itself …";
-  - per platform, "absolute review" lines for SUID/SGID files, world-writable files and
-    directories, symlinks into watched locations, and Critical/High/unknown vulnerabilities.
+  - per platform, "absolute review" lines for SUID/SGID files, files with capabilities,
+    world-writable files and directories, symlinks into watched locations, and Critical/High/unknown vulnerabilities.
 - `evaluate` takes a few minutes: under 4 for all four platforms on 2026-11-24.
 - Read them before you approve `promote`. For `eclipse-temurin:21-jre-resolute@sha256:577acb7a…`
   (Ubuntu 26.04.1 LTS), the first live run found exactly this on all four platforms:
@@ -268,7 +269,8 @@ GH_TOKEN="$(gh auth token)" python3 ci/audit_repo_settings.py --repo stefanf81/b
     `run/lock` and `var/lib/pebble/default`. The last one belongs to `/usr/bin/pebble`,
     Canonical's Pebble service manager, which Ubuntu ships in its container base images
     (Go module `github.com/canonical/pebble`, not owned by a `.deb` package);
-  - among the symlinks into watched locations, `var/lock` (pointing to `/run/lock`);
+  - among the symlinks into watched locations, `var/lock` (pointing to `/run/lock`). Since the
+    2026-12 fixes `var/run` (pointing to `/run` itself) is listed too;
   - no Critical, High or unrated vulnerabilities (amd64: 231 Medium, 13 Low).
 
   Anything else needs a reason before you approve. The full lists are in `decision.json` of

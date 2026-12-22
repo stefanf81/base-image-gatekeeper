@@ -31,7 +31,8 @@ SENSITIVE_PREFIXES = (
 def normalize(name):
     if not isinstance(name, str) or '\\' in name or '\x00' in name:
         raise ValueError(f'Unsafe TAR path {name!r}')
-    if len(name.encode('utf-8')) > MAX_PATH_LENGTH:
+    # tarfile decodes bytes that are not UTF-8 as surrogates; encode them back the same way.
+    if len(name.encode('utf-8', 'surrogateescape')) > MAX_PATH_LENGTH:
         raise ValueError('TAR member path exceeds allowed length')
     path = name.lstrip('/')
     while path.startswith('./'):
@@ -59,14 +60,13 @@ def is_code(path, mode, head):
 def inventory(stream):
     files, symlinks, symlink_metadata, directories, pending_hardlinks, special = {}, {}, {}, {}, {}, {}
     seen = set()
+    root_directory = None
     total_file_bytes = 0
     with tarfile.open(fileobj=stream, mode='r|*') as tf:
         for member in tf:
-            # `crane export` and other flattened TAR streams may include the root
-            # directory entry; its metadata isn't portable across export tools.
-            if member.isdir() and member.name in ('.', './', '/', ''):
-                continue
-            path = normalize(member.name)
+            # The export has an entry for `/` only when a layer has one; the policy checks it.
+            is_root = member.isdir() and member.name in ('.', './', '/', '')
+            path = '/' if is_root else normalize(member.name)
             if path in seen:
                 raise ValueError(f'Duplicate TAR member {path!r}: cannot trust flattened export')
             seen.add(path)
@@ -75,12 +75,15 @@ def inventory(stream):
             mode = member.mode & 0o7777
             # Flattened TAR exports may omit xattrs. Capture them where supplied, but
             # this inventory cannot prove absent metadata on a format that drops it.
-            security_attrs = {k: hashlib.sha256(str(v).encode('utf-8')).hexdigest()
+            security_attrs = {k: hashlib.sha256(str(v).encode('utf-8', 'surrogateescape')).hexdigest()
                               for k, v in sorted(member.pax_headers.items())
                               if k.startswith(('SCHILY.xattr.', 'LIBARCHIVE.xattr.',
                                                'SCHILY.acl.', 'SCHILY.fflags'))}
             common = {'mode': oct(mode), 'uid': member.uid, 'gid': member.gid,
                       'security_attrs': security_attrs}
+            if is_root:
+                root_directory = common
+                continue
             if member.isdir():
                 directories[path] = common
                 continue
@@ -146,7 +149,7 @@ def inventory(stream):
     sensitive.update({p: {'symlink_to': target} for p, target in symlinks.items() if is_sensitive(p)})
     return {'files': files, 'sensitive_files': sensitive, 'symlinks': symlinks,
             'symlink_metadata': symlink_metadata, 'directories': directories,
-            'special_files': special, 'inventory_version': 7, 'regular_file_count': len(files)}
+            'special_files': special, 'root_directory': root_directory, 'inventory_version': 8, 'regular_file_count': len(files)}
 
 
 def main():

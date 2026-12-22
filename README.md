@@ -24,9 +24,10 @@ gates.
 
 ```text
 catalog/Dockerfile.temurin pins eclipse-temurin@sha256:NEW   (pull request)
-  -> example-app-ci.yml / base-image-gate: compare main's sha256:OLD with sha256:NEW
+  -> example-app-ci.yml / base-image-gate: compare main's accepted sha256:OLD with sha256:NEW
        (diffoci, Syft, Grype, file inventory; never runs the image)
-       block (new Critical CVE, new SUID/SGID, world-writable system dir, ONBUILD) -> build fails
+       block (new Critical CVE, new SUID/SGID or capabilities,
+              world-writable system dir, ONBUILD)                        -> build fails
        attention (new High CVE, config change, unexplained code, ...)            -> build fails,
                                                     unless accepted in base-gate/config.json
        routine (version bumps, explained changes)                                -> reported

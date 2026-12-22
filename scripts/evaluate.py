@@ -29,8 +29,8 @@ import re
 DECISIONS = ('BLOCK', 'REVIEW', 'AUTO_PASS')
 IMAGE_REF_RE = re.compile(r'[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}')
 DIGEST_RE = re.compile(r'sha256:[a-f0-9]{64}')
-LIST_LIMIT = 15
-DETAIL_LIMIT = 80
+LIST_LIMIT = 15   # entries shown per reason; decision.json `platforms` holds the full lists
+CAPABILITY_ATTRIBUTE = '.xattr.security.capability'
 
 
 def load(path):
@@ -167,10 +167,48 @@ def _mode(item):
         return 0
 
 
+def _shown(items):
+    """The first entries for a reason line; says so when there are more."""
+    items = list(items)
+    if len(items) <= LIST_LIMIT:
+        return str(items)
+    return (f'{items[:LIST_LIMIT]} and {len(items) - LIST_LIMIT} more '
+            f'({len(items)} in total, full list in decision.json)')
+
+
+def _privilege_bits(item):
+    """The SUID (0o4000) and SGID (0o2000) bits, kept apart: SGID -> SUID is a new privilege."""
+    bits = _mode(item) & 0o6000
+    return bits or (0o6000 if item.get('suid_or_sgid') else 0)
+
+
+def _capabilities(item):
+    """Hashes of the file's Linux capability attribute (empty when it has none)."""
+    attrs = item.get('security_attrs') or {}
+    return sorted(value for name, value in attrs.items() if name.endswith(CAPABILITY_ATTRIBUTE))
+
+
+def _newly_privileged(new, old):
+    """A SUID or SGID bit the file did not have, or one that now runs as root's user or group."""
+    bits, old_bits = _privilege_bits(new), _privilege_bits(old)
+    return bool(bits & ~old_bits
+                or (bits & 0o4000 and new.get('uid') == 0 and old.get('uid') != 0)
+                or (bits & 0o2000 and new.get('gid') == 0 and old.get('gid') != 0))
+
+
+def _unsafe_root(entry):
+    return bool(entry) and bool(_mode(entry) & 0o002 or entry.get('uid') != 0)
+
+
 def _resolve_link(link_path, target):
-    if target.startswith('/'):
-        return posixpath.normpath(target).lstrip('/')
-    return posixpath.normpath(posixpath.join(posixpath.dirname(link_path), target)).lstrip('/')
+    """Path the link names, relative to the image root; `..` stops at the root as in the kernel."""
+    return posixpath.normpath(posixpath.join('/', posixpath.dirname(link_path), target)).lstrip('/')
+
+
+def _links_into(link_path, target, prefixes):
+    """True when the link points at one of the watched directories itself or below it."""
+    resolved = _resolve_link(link_path, target)
+    return any(resolved == prefix.rstrip('/') or resolved.startswith(prefix) for prefix in prefixes)
 
 
 def _vulnerabilities(scan, severity):
@@ -263,8 +301,12 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
     self_comparison (PoC): the candidate IS the approved baseline (the first approval after the
     bootstrap, or a re-approval of the same digest after a policy change). Every check above is
     a diff against the baseline and cannot fire, so the candidate's ABSOLUTE SUID/SGID files,
+    files with Linux capabilities,
     world-writable paths, symlinks into watched locations and Critical/High/unknown findings
-    are listed as review reasons. They never BLOCK: a stock Ubuntu image has setuid binaries."""
+    are listed as review reasons. They never BLOCK: a stock Ubuntu image has setuid binaries.
+
+    A reason shows at most LIST_LIMIT entries and says how many more there are; `platforms` in
+    the decision always holds the complete lists."""
     report_dir = pathlib.Path(report_dir)
     today = today or dt.datetime.now(dt.timezone.utc).date()
     platforms = [p for p in platforms if p]
@@ -307,11 +349,11 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
         env_changed = dict_changes(old_env, new_env)
         unexpected_env = [k for k in env_changed if k not in expected_env]
         if unexpected_env:
-            attention.append(f'{platform}: unexpected Env variables changed: {unexpected_env[:LIST_LIMIT]}')
+            attention.append(f'{platform}: unexpected Env variables changed: {_shown(unexpected_env)}')
         label_changed = dict_changes(old_cfg.get('Labels') or {}, new_cfg.get('Labels') or {})
         unexpected_labels = [k for k in label_changed if k not in expected_labels]
         if unexpected_labels:
-            attention.append(f'{platform}: unexpected Labels changed: {unexpected_labels[:LIST_LIMIT]}')
+            attention.append(f'{platform}: unexpected Labels changed: {_shown(unexpected_labels)}')
         if new_cfg.get('OnBuild') and old_cfg.get('OnBuild') != new_cfg.get('OnBuild'):
             block.append(f'{platform}: ONBUILD instructions appeared or changed')
 
@@ -334,13 +376,13 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
                     downgraded.append({'package': key, 'old': old_max, 'new': new_max})
         if added:
             attention.append(f'{platform}: {len(added)} previously absent packages added: '
-                             f'{[k[0] for k in added][:LIST_LIMIT]}')
+                             f'{_shown([k[0] for k in added])}')
         if removed and settings.get('review_removed_packages', True):
-            attention.append(f'{platform}: {len(removed)} packages removed: {[k[0] for k in removed][:LIST_LIMIT]}')
+            attention.append(f'{platform}: {len(removed)} packages removed: {_shown([k[0] for k in removed])}')
         if version_changed and settings.get('review_package_changes', True):
             routine.append(f'{platform}: {len(version_changed)} package version changes')
         if downgraded and settings.get('review_package_downgrades', True):
-            attention.append(f'{platform}: package downgrades: {[d["package"][0] for d in downgraded][:LIST_LIMIT]}')
+            attention.append(f'{platform}: package downgrades: {_shown([d["package"][0] for d in downgraded])}')
         changed_pkg_keys = set(added) | set(version_changed)
         owners = file_owners(new_sbom)
 
@@ -381,13 +423,13 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
                             if p not in new_code and p not in changed_code
                             and not watched(p) and not explained(p)]
         if watched_files:
-            attention.append(f'{platform}: files added/changed in watched locations: {watched_files[:LIST_LIMIT]}')
+            attention.append(f'{platform}: files added/changed in watched locations: {_shown(watched_files)}')
         if unexplained_new_code:
             attention.append(f'{platform}: new code files not explained by a package or vendor version change: '
-                             f'{unexplained_new_code[:LIST_LIMIT]}')
+                             f'{_shown(unexplained_new_code)}')
         if unexplained_changed_code:
             attention.append(f'{platform}: code files changed without a matching package/vendor version change: '
-                             f'{unexplained_changed_code[:LIST_LIMIT]}')
+                             f'{_shown(unexplained_changed_code)}')
         # Package and vendor version changes provide context, NOT safe-change authorization.
         if new_code or changed_code:
             routine.append(f'{platform}: {len(new_code)} new and {len(changed_code)} changed code files '
@@ -403,17 +445,28 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
                            f'({len(unexplained_data)} without an owning package/vendor change)')
 
         new_privileged = sorted(p for p, d in new_files.items()
-                                if d.get('suid_or_sgid') and not old_files.get(p, {}).get('suid_or_sgid', False))
+                                if _newly_privileged(d, old_files.get(p, {})))
+        # File capabilities can grant as much as SUID root. The inventory holds only a hash of
+        # the attribute, so a changed value counts as a gain too.
+        new_capabilities = sorted(p for p, d in new_files.items()
+                                  if _capabilities(d) and _capabilities(d) != _capabilities(old_files.get(p, {})))
+        privileged_owner = sorted(p for p, d in new_files.items()
+                                  if _privilege_bits(d) and p in old_files and p not in new_privileged
+                                  and (d.get('uid'), d.get('gid')) != (old_files[p].get('uid'), old_files[p].get('gid')))
+        if privileged_owner:
+            attention.append(f'{platform}: owner or group changed on SUID/SGID files: {_shown(privileged_owner)}')
+        if new_capabilities:
+            block.append(f'{platform}: files with new or changed Linux capabilities: {_shown(new_capabilities)}')
         if new_privileged:
-            block.append(f'{platform}: newly privileged (SUID/SGID) files: {new_privileged[:LIST_LIMIT]}')
+            block.append(f'{platform}: newly privileged (SUID/SGID) files: {_shown(new_privileged)}')
         world_writable = sorted(p for p in new_paths + changed_paths if _mode(new_files[p]) & 0o002)
         if world_writable:
-            attention.append(f'{platform}: world-writable files: {world_writable[:LIST_LIMIT]}')
+            attention.append(f'{platform}: world-writable files: {_shown(world_writable)}')
 
         old_special, new_special = old_fs.get('special_files', {}), new_fs.get('special_files', {})
         special_changed = dict_changes(old_special, new_special)
         if special_changed:
-            attention.append(f'{platform}: device/FIFO entries added/changed: {special_changed[:LIST_LIMIT]}')
+            attention.append(f'{platform}: device/FIFO entries added/changed: {_shown(special_changed)}')
 
         # Directory metadata is security-relevant even if all file bytes stay identical.
         # In particular, /etc turning 0755 -> 0777 must never be AUTO_PASS.
@@ -423,7 +476,7 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
         directory_changes = dict_changes(old_dirs, new_dirs)
         if directory_changes:
             attention.append(f'{platform}: directory ownership/mode/metadata changed: '
-                             f'{directory_changes[:LIST_LIMIT]}')
+                             f'{_shown(directory_changes)}')
         protected = settings.get('world_writable_directory_block_prefixes',
                                  ['etc', 'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'root', 'var/lib'])
         dangerous_dirs = []
@@ -434,7 +487,19 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
                 dangerous_dirs.append(path)
         if dangerous_dirs:
             block.append(f'{platform}: security-sensitive directories became world-writable: '
-                         f'{dangerous_dirs[:LIST_LIMIT]}')
+                         f'{_shown(dangerous_dirs)}')
+
+        # `/` itself, when the export has an entry for it (without one, runtimes use root 0755).
+        old_root, new_root = old_fs.get('root_directory'), new_fs.get('root_directory')
+        if _unsafe_root(new_root):
+            finding = (f'{platform}: the root directory / is world-writable or not owned by root '
+                       f'(mode {new_root.get("mode")}, uid {new_root.get("uid")})')
+            if old_root == new_root:
+                attention.append(finding + ', as in the baseline')
+            else:
+                block.append(finding)
+        elif old_root and new_root and old_root != new_root:
+            attention.append(f'{platform}: ownership, mode or metadata of the root directory / changed')
 
         old_link_meta = old_fs.get('symlink_metadata', {})
         new_link_meta = new_fs.get('symlink_metadata', {})
@@ -443,21 +508,21 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
         link_meta_changes = dict_changes(old_link_meta, new_link_meta)
         if link_meta_changes:
             attention.append(f'{platform}: symlink ownership/permissions/metadata changed: '
-                             f'{link_meta_changes[:LIST_LIMIT]}')
+                             f'{_shown(link_meta_changes)}')
 
         # Links ---------------------------------------------------------------------------
         old_links, new_links = old_fs.get('symlinks', {}), new_fs.get('symlinks', {})
         file_to_link = sorted(p for p in new_links if p in old_files)
         if file_to_link:
             code_marker = [f'{p} (code)' if _is_code(old_files[p]) else p for p in file_to_link]
-            attention.append(f'{platform}: regular files replaced by symlinks: {code_marker[:LIST_LIMIT]}')
+            attention.append(f'{platform}: regular files replaced by symlinks: {_shown(code_marker)}')
         suspicious_links = sorted(
             p for p, target in new_links.items()
-            if old_links.get(p) != target and _resolve_link(p, target).startswith(link_watch))
+            if old_links.get(p) != target and _links_into(p, target, link_watch))
         if settings.get('review_all_link_changes', True) and old_links != new_links:
             routine.append(f'{platform}: {len(dict_changes(old_links, new_links))} symlinks added/removed/retargeted')
         if suspicious_links:
-            attention.append(f'{platform}: new/retargeted symlinks into watched locations: {suspicious_links[:LIST_LIMIT]}')
+            attention.append(f'{platform}: new/retargeted symlinks into watched locations: {_shown(suspicious_links)}')
 
         # Security-sensitive files ----------------------------------------------------------
         old_sensitive = old_fs.get('sensitive_files', {})
@@ -465,7 +530,7 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
         sensitive_changed = sorted(p for p in set(old_sensitive) | set(new_sensitive)
                                    if old_sensitive.get(p) != new_sensitive.get(p))
         if sensitive_changed:
-            attention.append(f'{platform}: security-sensitive paths changed: {sensitive_changed[:LIST_LIMIT]}')
+            attention.append(f'{platform}: security-sensitive paths changed: {_shown(sensitive_changed)}')
 
         # Gate new Critical/High vulnerabilities, including those without a vendor fix.
         old_scan, new_scan = rd('old', 'grype'), rd('candidate', 'grype')
@@ -477,13 +542,13 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
                                         _vulnerabilities(old_scan, 'unknown'))
         if unknown_severity:
             attention.append(f'{platform}: new findings with unknown severity require investigation: '
-                             f'{unknown_severity[:LIST_LIMIT]}')
+                             f'{_shown(unknown_severity)}')
         accepted = {v: match_exception(exceptions, *v, candidate_ref, platform)
                     for v in newly_critical}
         excepted = [v for v in newly_critical if accepted[v]]
         blocking_critical = [v for v in newly_critical if not accepted[v]]
         if blocking_critical and settings.get('block_new_critical', True):
-            block.append(f'{platform}: new Critical vulnerabilities, including unfixed: {blocking_critical[:LIST_LIMIT]}')
+            block.append(f'{platform}: new Critical vulnerabilities, including unfixed: {_shown(blocking_critical)}')
         if excepted:
             for v in excepted:
                 e = accepted[v]
@@ -494,25 +559,27 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
             labels = ['{} ({} {}) until {}'.format(v[0], v[1], v[2], accepted[v]['expires'])
                       for v in excepted]
             attention.append(f'{platform}: new Critical vulnerabilities accepted by time-limited policy exception: '
-                             f'{labels[:LIST_LIMIT]}')
+                             f'{_shown(labels)}')
         if newly_high and settings.get('review_new_high', True):
-            attention.append(f'{platform}: new High vulnerabilities, including unfixed: {newly_high[:LIST_LIMIT]}')
+            attention.append(f'{platform}: new High vulnerabilities, including unfixed: {_shown(newly_high)}')
 
         absolute = {}
         if self_comparison:
             absolute = {
-                'suid_or_sgid_files': sorted(p for p, d in new_files.items() if d.get('suid_or_sgid')),
+                'suid_or_sgid_files': sorted(p for p, d in new_files.items() if _privilege_bits(d)),
+                'files_with_capabilities': sorted(p for p, d in new_files.items() if _capabilities(d)),
                 'world_writable_files': sorted(p for p, d in new_files.items() if _mode(d) & 0o002),
                 'world_writable_directories': sorted(p for p, d in new_dirs.items()
                                                      if isinstance(d, dict) and _mode(d) & 0o002),
                 'symlinks_into_watched_locations': sorted(
-                    p for p, target in new_links.items() if _resolve_link(p, target).startswith(link_watch)),
+                    p for p, target in new_links.items() if _links_into(p, target, link_watch)),
                 'critical': sorted(_vulnerabilities(new_scan, 'critical')),
                 'high': sorted(_vulnerabilities(new_scan, 'high')),
                 'unknown_severity': sorted(_vulnerabilities(new_scan, 'unknown')),
             }
             labels = {
                 'suid_or_sgid_files': 'SUID/SGID files',
+                'files_with_capabilities': 'files with Linux capabilities',
                 'world_writable_files': 'world-writable files',
                 'world_writable_directories': 'world-writable directories',
                 'symlinks_into_watched_locations': 'symlinks into watched locations',
@@ -523,43 +590,46 @@ def evaluate(report_dir, platforms, signature, provenance, settings, today=None,
             for key, label in labels.items():
                 if absolute[key]:
                     attention.append(f'{platform}: absolute review: {len(absolute[key])} {label}: '
-                                     f'{absolute[key][:LIST_LIMIT]}')
+                                     f'{_shown(absolute[key])}')
 
         details[platform] = {
             'config_changes': config_changes,
             'env_changed': env_changed,
             'labels_changed': label_changed,
-            'packages_added': [list(k) for k in added][:DETAIL_LIMIT],
-            'packages_removed': [list(k) for k in removed][:DETAIL_LIMIT],
-            'packages_version_changed': [list(k) for k in version_changed][:DETAIL_LIMIT],
+            'packages_added': [list(k) for k in added],
+            'packages_removed': [list(k) for k in removed],
+            'packages_version_changed': [list(k) for k in version_changed],
             'package_downgrades': [{'package': list(d['package']), 'old': d['old'], 'new': d['new']}
-                                   for d in downgraded][:DETAIL_LIMIT],
-            'new_files': new_paths[:DETAIL_LIMIT],
-            'removed_files': removed_paths[:DETAIL_LIMIT],
-            'changed_files': changed_paths[:DETAIL_LIMIT],
-            'new_code_files': new_code[:DETAIL_LIMIT],
-            'changed_code_files': changed_code[:DETAIL_LIMIT],
-            'removed_code_files': removed_code[:DETAIL_LIMIT],
+                                   for d in downgraded],
+            'new_files': new_paths,
+            'removed_files': removed_paths,
+            'changed_files': changed_paths,
+            'new_code_files': new_code,
+            'changed_code_files': changed_code,
+            'removed_code_files': removed_code,
             'changed_code_file_count': len(changed_code),
             'changed_file_count': len(changed_paths),
-            'watched_files': watched_files[:DETAIL_LIMIT],
-            'unexplained_new_code': unexplained_new_code[:DETAIL_LIMIT],
-            'unexplained_changed_code': unexplained_changed_code[:DETAIL_LIMIT],
-            'unexplained_data_files': unexplained_data[:DETAIL_LIMIT],
-            'new_suid_or_sgid': new_privileged[:DETAIL_LIMIT],
-            'world_writable_files': world_writable[:DETAIL_LIMIT],
-            'special_files_changed': special_changed[:DETAIL_LIMIT],
-            'directories_changed': directory_changes[:DETAIL_LIMIT],
-            'symlink_metadata_changed': link_meta_changes[:DETAIL_LIMIT],
-            'files_replaced_by_symlink': file_to_link[:DETAIL_LIMIT],
-            'suspicious_symlinks': suspicious_links[:DETAIL_LIMIT],
-            'changed_sensitive_paths': sensitive_changed[:DETAIL_LIMIT],
-            'new_critical': [list(v) for v in newly_critical][:DETAIL_LIMIT],
-            'new_high': [list(v) for v in newly_high][:DETAIL_LIMIT],
-            'unknown_severity': [list(v) for v in unknown_severity][:DETAIL_LIMIT],
+            'watched_files': watched_files,
+            'unexplained_new_code': unexplained_new_code,
+            'unexplained_changed_code': unexplained_changed_code,
+            'unexplained_data_files': unexplained_data,
+            'new_suid_or_sgid': new_privileged,
+            'new_file_capabilities': new_capabilities,
+            'privileged_owner_changed': privileged_owner,
+            'root_directory': {'old': old_root, 'new': new_root},
+            'world_writable_files': world_writable,
+            'special_files_changed': special_changed,
+            'directories_changed': directory_changes,
+            'symlink_metadata_changed': link_meta_changes,
+            'files_replaced_by_symlink': file_to_link,
+            'suspicious_symlinks': suspicious_links,
+            'changed_sensitive_paths': sensitive_changed,
+            'new_critical': [list(v) for v in newly_critical],
+            'new_high': [list(v) for v in newly_high],
+            'unknown_severity': [list(v) for v in unknown_severity],
         }
         if self_comparison:
-            details[platform]['absolute'] = {k: [list(v) if isinstance(v, tuple) else v for v in items][:DETAIL_LIMIT]
+            details[platform]['absolute'] = {k: [list(v) if isinstance(v, tuple) else v for v in items]
                                              for k, items in absolute.items()}
     review = attention + routine
     decision = 'BLOCK' if block else ('REVIEW' if review else 'AUTO_PASS')

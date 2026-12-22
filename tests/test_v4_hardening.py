@@ -88,7 +88,7 @@ class BranchProtectionTests(unittest.TestCase):
             'conditions':{'ref_name':{'include':['refs/heads/main'],'exclude':[]}},
             'bypass_actors':[], 'rules':[
                 {'type':'pull_request','parameters':{'required_approving_review_count':2,'dismiss_stale_reviews_on_push':True}},
-                {'type':'required_status_checks','parameters':{'required_status_checks':[{'context':'Security repository PR validation (no secrets) / unit-tests'}]}},
+                {'type':'required_status_checks','parameters':{'required_status_checks':[{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]}},
                 {'type':'deletion'}]})
         self.assertFalse(any('main branch update' in f for f in audit.audit(settings)))
 
@@ -98,7 +98,7 @@ class BranchProtectionTests(unittest.TestCase):
             'conditions':{'ref_name':{'include':['~DEFAULT_BRANCH'],'exclude':[]}},
             'bypass_actors':[{'actor_id':1,'actor_type':'Team','bypass_mode':'always'}],
             'rules':[{'type':'pull_request','parameters':{'required_approving_review_count':2,'dismiss_stale_reviews_on_push':True}},
-                {'type':'required_status_checks','parameters':{'required_status_checks':[{'context':'pr'}]}},
+                {'type':'required_status_checks','parameters':{'required_status_checks':[{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]}},
                 {'type':'deletion'}]})
         self.assertTrue(any('main branch update' in f for f in audit.audit(settings)))
 

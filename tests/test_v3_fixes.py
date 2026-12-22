@@ -625,7 +625,7 @@ class Finding13RepositorySettingsAuditTests(unittest.TestCase):
                 'branch_policies': {n: [{'name': 'main', 'type': 'branch'}] for n in audit.ENVIRONMENTS},
                 'rulesets': rules,
                 'main_branch_protection': {'required_pull_request_reviews': {'required_approving_review_count': 2, 'dismiss_stale_reviews': True},
-                                           'required_status_checks': {'checks': [{'context': 'security-pr / unit-tests'}]},
+                                           'required_status_checks': {'checks': [{'context': 'unit-tests'}, {'context': 'base-image-gate'}, {'context': 'test'}]},
                                            'enforce_admins': {'enabled': True},
                                            'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}}}
 

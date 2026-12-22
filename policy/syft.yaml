@@ -1,0 +1,4 @@
+# The only Syft configuration the pipelines use: every call passes `--config policy/syft.yaml`.
+# With an explicit file Syft no longer looks for .syft.yaml in the working directory or the
+# home directory, where exclusions could hide findings without a policy change.
+# Empty = the pinned version's defaults. This file is part of the base policy fingerprint.
